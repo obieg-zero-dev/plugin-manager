@@ -1,135 +1,192 @@
 import { jsxs, jsx } from "react/jsx-runtime";
-const REGISTRY_URL = "https://raw.githubusercontent.com/obieg-zero/plugin-registry/main/index.json";
+const STORE_URL = "https://obieg-zero-store.gotoreadyai.workers.dev";
+const productsPromise = fetch(`${STORE_URL}/products`).then((r) => r.json()).catch(() => []);
+const stripHtml = (html) => html.replace(/<[^>]*>/g, "");
 const plugin = ({ React, ui, icons, store, sdk }) => {
   const { useState, useEffect, useMemo } = React;
-  const STORE_ID = "__plugin-manager";
-  async function getSaved() {
-    var _a, _b;
-    return ((_b = (_a = await store.get(STORE_ID)) == null ? void 0 : _a.data) == null ? void 0 : _b.specs) ?? [];
-  }
-  async function setSaved(specs) {
-    const existing = await store.get(STORE_ID);
-    if (existing) await store.update(STORE_ID, { specs });
-    else await store.add("meta", { specs }, { id: STORE_ID });
-  }
   function Center() {
     const plugins = sdk.getAllPlugins();
-    const [spec, setSpec] = useState("");
     const [installed, setInstalled] = useState([]);
-    const [registry, setRegistry] = useState([]);
+    const [products, setProducts] = useState([]);
+    const [search, setSearch] = useState("");
+    const [licensedProducts, setLicensedProducts] = useState(/* @__PURE__ */ new Set());
+    const [activating, setActivating] = useState(false);
+    const [versionSpec, setVersionSpec] = useState(null);
+    const [versions, setVersions] = useState([]);
+    const [loadingVersions, setLoadingVersions] = useState(false);
+    const reload = () => sdk.getInstalledPlugins().then(setInstalled);
     useEffect(() => {
-      getSaved().then(setInstalled);
-    }, [plugins.length]);
-    useEffect(() => {
-      fetch(REGISTRY_URL).then((r) => r.json()).then((data) => setRegistry(data.plugins ?? [])).catch(() => sdk.log("Nie udało się pobrać katalogu pluginów", "error"));
+      reload();
     }, []);
-    const loadedIds = useMemo(() => new Set(plugins.map((p) => p.id)), [plugins]);
-    const isSearch = spec.trim() && !spec.includes("/");
+    useEffect(() => {
+      productsPromise.then(setProducts);
+    }, []);
+    useEffect(() => {
+      const auth = sdk.getStoreAuth();
+      if (!(auth == null ? void 0 : auth.licenseKey)) return;
+      fetch(`${STORE_URL}/validate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ licenseKey: auth.licenseKey })
+      }).then((r) => r.json()).then((d) => {
+        if (d.productId) setLicensedProducts((prev) => /* @__PURE__ */ new Set([...prev, d.productId]));
+      }).catch(() => sdk.log("Nie udalo sie zweryfikowac licencji", "error"));
+    }, []);
+    useEffect(() => {
+      const params = new URLSearchParams(window.location.search);
+      const productId = params.get("product_id");
+      const checkoutId = params.get("checkout_id");
+      if (!productId || !checkoutId) return;
+      window.history.replaceState({}, "", window.location.pathname);
+      sdk.setStoreAuth({ licenseKey: checkoutId });
+      setLicensedProducts((prev) => /* @__PURE__ */ new Set([...prev, productId]));
+      setActivating(true);
+      installSpec(`store://${productId}`).then(() => sdk.log("Plugin zainstalowany po zakupie", "ok")).catch(() => sdk.log("Blad instalacji po zakupie", "error")).finally(() => setActivating(false));
+    }, []);
+    const installedSpecs = useMemo(() => new Set(installed.map((p) => p.spec)), [installed]);
     const filtered = useMemo(() => {
-      if (!isSearch) return [];
-      const q = spec.toLowerCase();
-      return registry.filter(
-        (e) => !loadedIds.has(e.id) && (e.label.toLowerCase().includes(q) || e.id.toLowerCase().includes(q) || (e.description ?? "").toLowerCase().includes(q) || (e.tags ?? []).some((t) => t.includes(q)))
+      if (!search.trim() || search.includes("/")) return [];
+      const q = search.toLowerCase();
+      return products.filter(
+        (p) => !installedSpecs.has(`store://${p.id}`) && (p.name.toLowerCase().includes(q) || p.description.toLowerCase().includes(q) || p.pluginId.toLowerCase().includes(q))
       );
-    }, [registry, spec, loadedIds, isSearch]);
-    function specForPlugin(p) {
-      return installed.find((s) => s.endsWith(p.id) || s.endsWith("plugin-" + p.id) || s.includes(p.id));
-    }
+    }, [products, search, installedSpecs]);
     async function installSpec(s) {
       s = s.trim();
       if (!s) return;
-      await sdk.loadPlugin(s);
-      const saved = await getSaved();
-      if (!saved.includes(s)) {
-        const next = [...saved, s];
-        await setSaved(next);
-        setInstalled(next);
+      sdk.useHostStore.setState({ progress: true });
+      try {
+        const productId = s.startsWith("store://") ? s.slice(8) : null;
+        const product = productId ? (await productsPromise).find((p) => p.id === productId) : null;
+        await sdk.installPlugin(s, product == null ? void 0 : product.name);
+        await reload();
+        sdk.log("Zainstalowano: " + s, "ok");
+      } finally {
+        sdk.useHostStore.setState({ progress: false });
       }
-      setSpec("");
-      sdk.log("Zainstalowano: " + s, "ok");
     }
-    async function uninstall(id) {
-      const pluginSpec = specForPlugin({ id });
-      sdk.unregisterPlugin(id);
-      if (pluginSpec) {
-        const next = (await getSaved()).filter((s) => s !== pluginSpec);
-        await setSaved(next);
-        setInstalled(next);
+    async function uninstallSpec(spec) {
+      await sdk.uninstallPlugin(spec);
+      await reload();
+      sdk.log("Odinstalowano — przeladuj strone aby zakonczyc", "ok");
+    }
+    async function fetchVersions(spec) {
+      const repo = spec.split("@")[0];
+      if (!repo.includes("/")) return;
+      setVersionSpec(spec);
+      setLoadingVersions(true);
+      setVersions([]);
+      try {
+        const tags = await fetch(`${STORE_URL}/tags/${repo}`).then((r) => r.json());
+        setVersions(tags);
+      } catch {
+        sdk.log("Nie udalo sie pobrac wersji", "error");
+      } finally {
+        setLoadingVersions(false);
       }
-      sdk.log("Odinstalowano: " + id, "ok");
+    }
+    async function changeVersion(oldSpec, tag) {
+      const newSpec = `${oldSpec.split("@")[0]}@${tag}`;
+      await sdk.uninstallPlugin(oldSpec);
+      await sdk.installPlugin(newSpec);
+      await reload();
+      setVersionSpec(null);
+      sdk.log(`Zmieniono na ${newSpec} — przeladuj strone`, "ok");
+    }
+    async function buyPlugin(p) {
+      try {
+        const res = await fetch(`${STORE_URL}/checkout`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ productId: p.id, successUrl: window.location.origin + window.location.pathname })
+        });
+        const data = await res.json();
+        if (data.checkoutUrl) window.location.href = data.checkoutUrl;
+        else sdk.log(data.error || "Blad tworzenia platnosci", "error");
+      } catch {
+        sdk.log("Blad polaczenia ze sklepem", "error");
+      }
+    }
+    function pluginAction(p) {
+      const spec = `store://${p.id}`;
+      const isInstalled = installedSpecs.has(spec);
+      const isLoaded = plugins.some((pl) => pl.id === p.pluginId);
+      if (isInstalled || isLoaded) return /* @__PURE__ */ jsxs(ui.Row, { children: [
+        licensedProducts.has(p.id) && /* @__PURE__ */ jsx(ui.Badge, { color: "success", children: "Licencja" }),
+        /* @__PURE__ */ jsx(ui.Badge, { children: "Zainstalowany" }),
+        isInstalled && /* @__PURE__ */ jsx(ui.Button, { color: "error", size: "xs", outline: true, onClick: () => uninstallSpec(spec), children: "Odinstaluj" })
+      ] });
+      if (licensedProducts.has(p.id)) return /* @__PURE__ */ jsxs(ui.Row, { children: [
+        /* @__PURE__ */ jsx(ui.Badge, { color: "success", children: "Licencja" }),
+        /* @__PURE__ */ jsx(ui.Button, { size: "xs", onClick: () => installSpec(spec), children: "Dodaj" })
+      ] });
+      if (p.price === 0) return /* @__PURE__ */ jsx(ui.Button, { size: "xs", onClick: () => installSpec(spec), children: "Dodaj" });
+      return /* @__PURE__ */ jsxs(ui.Button, { size: "xs", onClick: () => buyPlugin(p), children: [
+        "Kup ",
+        p.priceFormatted
+      ] });
     }
     return /* @__PURE__ */ jsxs(ui.Page, { children: [
-      /* @__PURE__ */ jsxs(ui.Card, { title: "Zainstaluj plugin", children: [
+      /* @__PURE__ */ jsxs(ui.Card, { title: activating ? "Aktywacja zakupu..." : "Dodaj nowy plugin", children: [
         /* @__PURE__ */ jsxs(ui.Row, { children: [
           /* @__PURE__ */ jsx(
             ui.Input,
             {
-              placeholder: "Szukaj lub wpisz org/repo@branch",
-              value: spec,
-              onChange: (e) => setSpec(e.target.value),
+              placeholder: "Szukaj pluginu...",
+              value: search,
+              onChange: (e) => setSearch(e.target.value),
               onKeyDown: (e) => {
-                if (e.key === "Enter" && spec.includes("/")) installSpec(spec);
+                if (e.key === "Enter" && search.includes("/")) installSpec(search);
               }
             }
           ),
-          spec.includes("/") && /* @__PURE__ */ jsx(ui.Button, { onClick: () => installSpec(spec), children: "Zainstaluj" })
+          search.includes("/") && /* @__PURE__ */ jsx(ui.Button, { onClick: () => installSpec(search), children: "Zainstaluj" })
         ] }),
-        isSearch && filtered.length > 0 && /* @__PURE__ */ jsx(ui.Stack, { children: filtered.map((entry) => /* @__PURE__ */ jsx(
-          ui.ListItem,
-          {
-            label: entry.label,
-            detail: (entry.version ? "v" + entry.version + " · " : "") + (entry.description ?? ""),
-            action: /* @__PURE__ */ jsx(ui.Button, { size: "xs", onClick: () => setSpec(entry.repo + "@main"), children: "Wybierz" })
-          },
-          entry.id
-        )) })
+        /* @__PURE__ */ jsx(ui.Stack, { children: filtered.map(
+          (p) => /* @__PURE__ */ jsx(
+            ui.ListItem,
+            {
+              label: p.name,
+              detail: stripHtml(p.description) + (p.price > 0 ? " · " + p.priceFormatted : " · Darmowy"),
+              action: pluginAction(p)
+            },
+            p.id
+          )
+        ) })
       ] }),
-      /* @__PURE__ */ jsx(ui.Card, { title: `Załadowane (${plugins.length})`, children: /* @__PURE__ */ jsx(ui.Stack, { children: plugins.map((p) => {
-        const fromSpec = specForPlugin(p);
-        return /* @__PURE__ */ jsx(
-          ui.ListItem,
-          {
-            label: p.label,
-            detail: p.id + (p.version ? " v" + p.version : "") + (p.description ? " · " + p.description : ""),
-            action: !fromSpec ? /* @__PURE__ */ jsx(ui.Badge, { color: "ghost", children: "config" }) : /* @__PURE__ */ jsx(ui.Button, { color: "error", size: "xs", outline: true, onClick: () => uninstall(p.id), children: "Odinstaluj" })
-          },
-          p.id
-        );
+      installed.length > 0 && /* @__PURE__ */ jsx(ui.Card, { title: "Zainstalowane pluginy", children: /* @__PURE__ */ jsx(ui.Stack, { children: installed.map((p) => {
+        const isGh = p.spec.includes("/") && !p.spec.startsWith("store://");
+        const pluginDef = plugins.find((pl) => pl.id === p.spec.replace(/^store:\/\//, "").split("@")[0].split("/").pop());
+        const ver = pluginDef == null ? void 0 : pluginDef.version;
+        const detail = [ver && `v${ver}`, isGh && (p.spec.split("@")[1] ?? "main")].filter(Boolean).join(" · ");
+        return /* @__PURE__ */ jsxs(React.Fragment, { children: [
+          /* @__PURE__ */ jsx(
+            ui.ListItem,
+            {
+              label: p.label,
+              detail: detail || void 0,
+              action: /* @__PURE__ */ jsxs(ui.Row, { children: [
+                isGh && /* @__PURE__ */ jsx(ui.Button, { size: "xs", outline: true, onClick: () => versionSpec === p.spec ? setVersionSpec(null) : fetchVersions(p.spec), children: "Zmien wersje" }),
+                /* @__PURE__ */ jsx(ui.Button, { color: "error", size: "xs", outline: true, onClick: () => uninstallSpec(p.spec), children: "Odinstaluj" })
+              ] })
+            }
+          ),
+          versionSpec === p.spec && /* @__PURE__ */ jsx(ui.Row, { children: loadingVersions ? /* @__PURE__ */ jsx("span", { children: "Ladowanie..." }) : versions.length === 0 ? /* @__PURE__ */ jsx("span", { children: "Brak tagow" }) : /* @__PURE__ */ jsxs("select", { onChange: (e) => e.target.value && changeVersion(p.spec, e.target.value), style: { padding: "4px 8px" }, children: [
+            /* @__PURE__ */ jsx("option", { value: "", children: "Wybierz wersje..." }),
+            /* @__PURE__ */ jsx("option", { value: "main", children: "main (najnowsza)" }),
+            versions.map((v) => /* @__PURE__ */ jsx("option", { value: v, children: v }, v))
+          ] }) })
+        ] }, p.spec);
       }) }) })
     ] });
   }
-  function Footer() {
-    const tofu = store.usePosts("_integrity");
-    return /* @__PURE__ */ jsxs(ui.Button, { size: "xs", color: "warning", outline: true, onClick: async () => {
-      let count = 0;
-      for (const p of tofu) {
-        try {
-          await store.remove(p.id);
-          count++;
-        } catch {
-        }
-      }
-      sdk.log(`Wyczyszczono TOFU (${count}) — przeładuj stronę`, "ok");
-    }, children: [
-      "Resetuj TOFU (",
-      tofu.length,
-      ")"
-    ] });
-  }
-  function setup() {
-    getSaved().then((specs) => {
-      for (const s of specs) sdk.loadPlugin(s);
-    });
-  }
   sdk.registerView("manager.center", { slot: "center", component: Center });
-  sdk.registerView("manager.footer", { slot: "footer", component: Footer });
   return {
-    id: "manager",
-    label: "Plugins",
-    version: "0.2.0",
-    description: "Install and manage plugins",
-    icon: icons.Package,
-    setup
+    id: "plugin-manager",
+    label: "Pluginy",
+    version: "0.7.0",
+    description: "Sklep pluginow",
+    icon: icons.Package
   };
 };
 export {
